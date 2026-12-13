@@ -1,6 +1,9 @@
 <?php
 declare(strict_types=1);
 
+if (is_dir('/tmp') && is_writable('/tmp')) {
+    ini_set('session.save_path', '/tmp');
+}
 session_start();
 
 if (!function_exists('collect_initials')) {

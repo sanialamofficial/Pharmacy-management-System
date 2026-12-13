@@ -34,6 +34,11 @@ class Medicine extends Model
         'Ointment',
     ];
 
+    private function daysUntil(string $dateStr): int
+    {
+        return (int)floor((strtotime($dateStr) - strtotime(date('Y-m-d'))) / 86400);
+    }
+
     public function getAll(array $filters = [], int $threshold = 5, int $expiryDays = 30): array
     {
         $where = ['1=1'];
@@ -61,8 +66,8 @@ class Medicine extends Model
                     $params[] = $threshold;
                     break;
                 case 'expiring':
-                    $where[] = "expiry_date <= date('now', '+' || ? || ' days')";
-                    $params[] = $expiryDays;
+                    $where[] = 'expiry_date <= ?';
+                    $params[] = date('Y-m-d', strtotime("+{$expiryDays} days"));
                     break;
                 case 'rx':
                     $where[] = 'rx_required = 1';
@@ -70,10 +75,15 @@ class Medicine extends Model
             }
         }
 
-        $sql = 'SELECT *, CAST((julianday(expiry_date) - julianday("now")) AS INTEGER) AS days_to_expiry FROM medicines WHERE ' . implode(' AND ', $where) . ' ORDER BY stock_qty ASC, brand_name ASC';
+        $sql = 'SELECT * FROM medicines WHERE ' . implode(' AND ', $where) . ' ORDER BY stock_qty ASC, brand_name ASC';
         $stmt = $this->db->prepare($sql);
         $stmt->execute($params);
-        return $stmt->fetchAll();
+        $rows = $stmt->fetchAll();
+
+        foreach ($rows as &$r) {
+            $r['days_to_expiry'] = $this->daysUntil($r['expiry_date']);
+        }
+        return $rows;
     }
 
     public function findById(int $id): ?array
@@ -101,22 +111,21 @@ class Medicine extends Model
 
     public function getLowStock(int $threshold = 5, int $limit = 6): array
     {
-        $stmt = $this->db->prepare('SELECT * FROM medicines WHERE stock_qty < ? ORDER BY stock_qty ASC, brand_name ASC LIMIT ?');
-        $stmt->execute([$threshold, $limit]);
+        $stmt = $this->db->prepare('SELECT * FROM medicines WHERE stock_qty < ? ORDER BY stock_qty ASC, brand_name ASC LIMIT ' . (int)$limit);
+        $stmt->execute([$threshold]);
         return $stmt->fetchAll();
     }
 
     public function getExpiringSoon(int $days = 30, int $limit = 5): array
     {
-        $stmt = $this->db->prepare("
-            SELECT *, CAST((julianday(expiry_date) - julianday('now')) AS INTEGER) AS days_left
-            FROM medicines
-            WHERE expiry_date <= date('now', '+' || ? || ' days')
-            ORDER BY expiry_date ASC
-            LIMIT ?
-        ");
-        $stmt->execute([$days, $limit]);
-        return $stmt->fetchAll();
+        $cutoff = date('Y-m-d', strtotime("+{$days} days"));
+        $stmt = $this->db->prepare('SELECT * FROM medicines WHERE expiry_date <= ? ORDER BY expiry_date ASC LIMIT ' . (int)$limit);
+        $stmt->execute([$cutoff]);
+        $rows = $stmt->fetchAll();
+        foreach ($rows as &$r) {
+            $r['days_left'] = $this->daysUntil($r['expiry_date']);
+        }
+        return $rows;
     }
 
     public function create(array $data): int

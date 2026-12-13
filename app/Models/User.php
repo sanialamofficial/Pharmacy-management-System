@@ -25,11 +25,12 @@ class User extends Model
 
     public function getStaffWithStats(): array
     {
+        $since30d = date('Y-m-d H:i:s', strtotime('-30 days'));
         $sql = "
             SELECT
                 u.*,
-                COUNT(CASE WHEN s.created_at >= datetime('now', '-30 days') THEN 1 END) AS bills_30d,
-                COALESCE(SUM(CASE WHEN s.created_at >= datetime('now', '-30 days') THEN s.total_amount ELSE 0 END), 0) AS revenue_30d,
+                COUNT(CASE WHEN s.created_at >= ? THEN 1 END) AS bills_30d,
+                COALESCE(SUM(CASE WHEN s.created_at >= ? THEN s.total_amount ELSE 0 END), 0) AS revenue_30d,
                 MAX(s.created_at) AS last_sale_at
             FROM users u
             LEFT JOIN sales s ON s.user_id = u.id
@@ -37,7 +38,9 @@ class User extends Model
             GROUP BY u.id
             ORDER BY u.status ASC, revenue_30d DESC, u.full_name ASC
         ";
-        return $this->db->query($sql)->fetchAll();
+        $stmt = $this->db->prepare($sql);
+        $stmt->execute([$since30d, $since30d]);
+        return $stmt->fetchAll();
     }
 
     public function getAllStaffForFilter(): array
@@ -92,7 +95,6 @@ class User extends Model
         $check = $this->db->prepare('SELECT COUNT(*) FROM sales WHERE user_id = ?');
         $check->execute([$id]);
         if ((int)$check->fetchColumn() > 0) {
-            // Preserve ledger integrity: suspend if they have sales history
             $stmt = $this->db->prepare("UPDATE users SET status = 'suspended' WHERE id = ?");
             return $stmt->execute([$id]);
         }

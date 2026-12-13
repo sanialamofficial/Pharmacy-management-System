@@ -52,9 +52,56 @@ class Controller
         exit;
     }
 
+    private function authSecret(): string
+    {
+        $key = getenv('APP_KEY') ?: ($_ENV['APP_KEY'] ?? getenv('DB_PASS') ?: 'dispensa-local-secret-key');
+        return hash('sha256', (string)$key);
+    }
+
+    protected function setAuthUser(array $user): void
+    {
+        unset($user['password_hash']);
+        $_SESSION['user'] = $user;
+
+        $payload = base64_encode(json_encode($user));
+        $sig = hash_hmac('sha256', $payload, $this->authSecret());
+        setcookie('dispensa_auth', $payload . '.' . $sig, [
+            'expires' => time() + 86400 * 7,
+            'path' => '/',
+            'httponly' => true,
+            'samesite' => 'Lax',
+        ]);
+    }
+
+    protected function clearAuthUser(): void
+    {
+        unset($_SESSION['user']);
+        setcookie('dispensa_auth', '', [
+            'expires' => time() - 3600,
+            'path' => '/',
+            'httponly' => true,
+            'samesite' => 'Lax',
+        ]);
+    }
+
     protected function currentUser(): ?array
     {
-        return $_SESSION['user'] ?? null;
+        if (!empty($_SESSION['user'])) {
+            return $_SESSION['user'];
+        }
+        $cookie = $_COOKIE['dispensa_auth'] ?? '';
+        if ($cookie !== '' && str_contains($cookie, '.')) {
+            [$payload, $sig] = explode('.', $cookie, 2);
+            $expected = hash_hmac('sha256', $payload, $this->authSecret());
+            if (hash_equals($expected, $sig)) {
+                $decoded = json_decode(base64_decode($payload), true);
+                if (is_array($decoded) && !empty($decoded['id'])) {
+                    $_SESSION['user'] = $decoded;
+                    return $decoded;
+                }
+            }
+        }
+        return null;
     }
 
     protected function requireAuth(): array

@@ -6,33 +6,111 @@ namespace App\Core;
 class Database
 {
     private static ?\PDO $instance = null;
+    private static string $driver = 'sqlite';
+
+    public static function getDriver(): string
+    {
+        self::getInstance();
+        return self::$driver;
+    }
+
+    public static function isMysql(): bool
+    {
+        return self::getDriver() === 'mysql';
+    }
+
+    private static function env(string $key, ?string $default = null): ?string
+    {
+        $val = $_ENV[$key] ?? $_SERVER[$key] ?? getenv($key);
+        if ($val === false || $val === null || $val === '') {
+            return $default;
+        }
+        return (string)$val;
+    }
 
     public static function getInstance(): \PDO
     {
-        if (self::$instance === null) {
-            $config = require __DIR__ . '/../../config/config.php';
-            $dbPath = $config['db_path'];
-            $needsSeed = !file_exists($dbPath);
+        if (self::$instance !== null) {
+            return self::$instance;
+        }
 
-            $dir = dirname($dbPath);
-            if (!is_dir($dir)) {
-                mkdir($dir, 0775, true);
+        $config = require __DIR__ . '/../../config/config.php';
+
+        $dbUrl = self::env('DATABASE_URL') ?? self::env('MYSQL_URL');
+        $dbHost = self::env('DB_HOST');
+
+        if ($dbUrl !== null || $dbHost !== null) {
+            self::$driver = 'mysql';
+            if ($dbUrl !== null) {
+                $parts = parse_url($dbUrl);
+                $host = $parts['host'] ?? '127.0.0.1';
+                $port = (int)($parts['port'] ?? 4000);
+                $user = isset($parts['user']) ? urldecode($parts['user']) : 'root';
+                $pass = isset($parts['pass']) ? urldecode($parts['pass']) : '';
+                $dbName = ltrim($parts['path'] ?? '/test', '/') ?: 'test';
+            } else {
+                $host = $dbHost;
+                $port = (int)self::env('DB_PORT', '4000');
+                $user = self::env('DB_USER', 'root');
+                $pass = self::env('DB_PASS', '');
+                $dbName = self::env('DB_NAME', 'test');
             }
 
-            $pdo = new \PDO('sqlite:' . $dbPath);
-            $pdo->setAttribute(\PDO::ATTR_ERRMODE, \PDO::ERRMODE_EXCEPTION);
-            $pdo->setAttribute(\PDO::ATTR_DEFAULT_FETCH_MODE, \PDO::FETCH_ASSOC);
-            $pdo->exec('PRAGMA foreign_keys = ON;');
+            $dsn = "mysql:host={$host};port={$port};dbname={$dbName};charset=utf8mb4";
+            $options = [
+                \PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION,
+                \PDO::ATTR_DEFAULT_FETCH_MODE => \PDO::FETCH_ASSOC,
+            ];
 
-            if ($needsSeed) {
-                $schema = file_get_contents($config['schema_path']);
+            if (defined('PDO::MYSQL_ATTR_SSL_VERIFY_SERVER_CERT')) {
+                $options[\PDO::MYSQL_ATTR_SSL_VERIFY_SERVER_CERT] = false;
+            }
+            $caPath = self::env('DB_SSL_CA');
+            if ($caPath && defined('PDO::MYSQL_ATTR_SSL_CA')) {
+                $options[\PDO::MYSQL_ATTR_SSL_CA] = $caPath;
+            } elseif (file_exists('/etc/ssl/certs/ca-certificates.crt') && defined('PDO::MYSQL_ATTR_SSL_CA')) {
+                $options[\PDO::MYSQL_ATTR_SSL_CA] = '/etc/ssl/certs/ca-certificates.crt';
+            }
+
+            $pdo = new \PDO($dsn, $user, $pass, $options);
+
+            // Auto-initialize MySQL/TiDB tables & seed data if empty
+            $hasUsersTable = (bool)$pdo->query("SHOW TABLES LIKE 'users'")->fetchColumn();
+            if (!$hasUsersTable) {
+                $schema = file_get_contents(__DIR__ . '/../../database/schema.mysql.sql');
                 $pdo->exec($schema);
+            }
+            $userCount = (int)$pdo->query('SELECT COUNT(*) FROM users')->fetchColumn();
+            if ($userCount === 0) {
                 self::seed($pdo);
             }
 
             self::$instance = $pdo;
+            return self::$instance;
         }
 
+        // Local SQLite fallback (zero-config local dev)
+        self::$driver = 'sqlite';
+        $dbPath = $config['db_path'];
+        $needsSeed = !file_exists($dbPath);
+
+        $dir = dirname($dbPath);
+        if (!is_dir($dir)) {
+            mkdir($dir, 0775, true);
+        }
+
+        $pdo = new \PDO('sqlite:' . $dbPath);
+        $pdo->setAttribute(\PDO::ATTR_ERRMODE, \PDO::ERRMODE_EXCEPTION);
+        $pdo->setAttribute(\PDO::ATTR_DEFAULT_FETCH_MODE, \PDO::FETCH_ASSOC);
+        $pdo->exec('PRAGMA foreign_keys = ON;');
+
+        if ($needsSeed) {
+            $schema = file_get_contents($config['schema_path']);
+            $pdo->exec($schema);
+            self::seed($pdo);
+        }
+
+        self::$instance = $pdo;
         return self::$instance;
     }
 
@@ -40,7 +118,6 @@ class Database
     {
         $passwordHash = password_hash('greenleaf', PASSWORD_DEFAULT);
 
-        // 1. Seed Users (Admin + 4 Staff matching reference site)
         $users = [
             ['Rehana Kabir', 'rehana@greenleaf.rx', $passwordHash, 'admin', 'Lead Pharmacist & Owner', 'Day (9a-6p)', '+1 (555) 210-4401', 'active', date('Y-m-d', strtotime('-420 days'))],
             ['Tomás Okafor', 'tomas@greenleaf.rx', $passwordHash, 'staff', 'Senior Counter Pharmacist', 'Morning (8a-4p)', '+1 (555) 210-4402', 'active', date('Y-m-d', strtotime('-290 days'))],
@@ -54,21 +131,17 @@ class Database
             $userStmt->execute($u);
         }
 
-        // 2. Seed 32 Medicines across all 11 categories
         $medicines = [
-            // Low stock (< 5) & Expiring soon items
             ['ORSaline-N', 'Oral Rehydration Salts', '10.25 g', 'Sachet', 'Gastrointestinal', 'SMC Enterprise', 'Shelf C3', 0.45, 0, 'OS2411', date('Y-m-d', strtotime('+240 days')), 0],
             ['Alatrol', 'Cetirizine Hydrochloride', '10 mg', 'Tablet', 'Allergy', 'Square Pharma', 'Shelf E1', 0.35, 1, 'AL2488', date('Y-m-d', strtotime('+190 days')), 0],
             ['Mixtard 30', 'Human Insulin (30/70)', '100 IU/ml', 'Vial', 'Diabetes', 'Novo Nordisk', 'Shelf Fridge', 16.72, 2, 'MX2404', date('Y-m-d', strtotime('+140 days')), 1],
             ['Brufen', 'Ibuprofen', '400 mg', 'Tablet', 'Analgesic', 'Abbott', 'Shelf A2', 0.60, 3, 'BR2419', date('Y-m-d', strtotime('+280 days')), 0],
             ['Zimax', 'Azithromycin', '500 mg', 'Tablet', 'Antibiotic', 'Square Pharma', 'Shelf B1', 1.85, 4, 'ZM2433', date('Y-m-d', strtotime('+210 days')), 1],
 
-            // Expiring soon (<= 30 days)
             ['Rivotril', 'Clonazepam', '0.5 mg', 'Tablet', 'Neurology & Mental Health', 'Roche', 'Shelf N1', 1.20, 28, 'RV2391', date('Y-m-d', strtotime('+11 days')), 1],
             ['Ventolin', 'Salbutamol', '100 mcg', 'Inhaler', 'Respiratory', 'GSK', 'Shelf R2', 6.40, 18, 'VN2377', date('Y-m-d', strtotime('+17 days')), 1],
             ['Antacid Plus', 'Magaldrate + Simethicone', '200 ml', 'Suspension', 'Gastrointestinal', 'Square Pharma', 'Shelf C1', 3.25, 22, 'OP2469', date('Y-m-d', strtotime('+26 days')), 0],
 
-            // Regular catalog (24 more = 32 total)
             ['Azithrocin', 'Azithromycin', '500 mg', 'Tablet', 'Antibiotic', 'Beximco Pharma', 'Shelf B1', 1.75, 42, 'AZ2451', date('Y-m-d', strtotime('+310 days')), 1],
             ['Ciprocin', 'Ciprofloxacin', '500 mg', 'Tablet', 'Antibiotic', 'Square Pharma', 'Shelf B2', 2.45, 64, 'CP2490', date('Y-m-d', strtotime('+340 days')), 1],
             ['Fexo', 'Fexofenadine', '120 mg', 'Tablet', 'Allergy', 'Square Pharma', 'Shelf E2', 0.90, 58, 'FX2462', date('Y-m-d', strtotime('+265 days')), 0],
@@ -100,9 +173,10 @@ class Database
             $medStmt->execute($m);
         }
 
-        // 3. Seed realistic sales over the last 30 days
-        $medRows = $pdo->query('SELECT id, brand_name, strength, unit_price, rx_required FROM medicines')->fetchAll();
-        $staffIds = [2, 3, 4]; // Tomás, Priya, Elin
+        $medRows = $pdo->query('SELECT id, brand_name, strength, unit_price, rx_required FROM medicines ORDER BY id ASC')->fetchAll();
+        $userRows = $pdo->query("SELECT id FROM users WHERE role = 'staff' AND status = 'active' ORDER BY id ASC")->fetchAll(\PDO::FETCH_COLUMN);
+        $staffIds = array_map('intval', $userRows);
+
         $payments = ['Cash', 'Card', 'Mobile'];
         $customers = [
             ['Amina Rahman', '+1 (555) 401-1201'],
@@ -119,29 +193,24 @@ class Database
         $itemStmt = $pdo->prepare('INSERT INTO sale_items (sale_id, medicine_id, medicine_name, qty, unit_price, line_total) VALUES (?, ?, ?, ?, ?, ?)');
 
         $invoiceCounter = 840;
-        // Generate ~85 bills spread across the past 30 days (with plenty in last 7 days and today)
         for ($dayOffset = 29; $dayOffset >= 0; $dayOffset--) {
             $billsToday = $dayOffset === 0 ? 6 : ($dayOffset < 7 ? 5 : 2);
             for ($b = 0; $b < $billsToday; $b++) {
                 $invoiceCounter++;
                 $invoiceNo = sprintf('INV-%05d', $invoiceCounter);
-                // Weight staff: Priya (3), Tomás (2), Elin (4)
-                $staffId = $staffIds[($invoiceCounter + $b) % 3];
-                if ($b % 4 === 0) {
-                    $staffId = 3; // Priya slightly higher share
+                $staffId = $staffIds[($invoiceCounter + $b) % count($staffIds)];
+                if ($b % 4 === 0 && isset($staffIds[1])) {
+                    $staffId = $staffIds[1];
                 }
                 $cust = $customers[($invoiceCounter + $dayOffset) % count($customers)];
                 $payment = $payments[($invoiceCounter + $b) % count($payments)];
                 $discountPct = ($invoiceCounter % 5 === 0) ? 5 : (($invoiceCounter % 11 === 0) ? 10 : 0);
 
-                $hour = 9 + (($b * 2 + $dayOffset) % 11); // 9am - 7pm
+                $hour = 9 + (($b * 2 + $dayOffset) % 11);
                 $minute = ($invoiceCounter * 7) % 60;
-                $timestamp = date('Y-m-d H:i:s', strtotime("-{$dayOffset} days") + ($hour * 3600) + ($minute * 60) - (int)date('H') * 3600 - (int)date('i') * 60);
-                // Simpler deterministic timestamp on that day:
                 $dateStr = date('Y-m-d', strtotime("-{$dayOffset} days"));
                 $timestamp = sprintf('%s %02d:%02d:00', $dateStr, $hour, $minute);
 
-                // Pick 2-4 items
                 $numItems = 2 + ($invoiceCounter % 3);
                 $subtotal = 0.0;
                 $rxChecked = 0;
@@ -155,10 +224,10 @@ class Database
                         $rxChecked = 1;
                     }
                     $chosenItems[] = [
-                        'id' => $med['id'],
+                        'id' => (int)$med['id'],
                         'name' => $med['brand_name'] . ' ' . $med['strength'],
                         'qty' => $qty,
-                        'unit_price' => $med['unit_price'],
+                        'unit_price' => (float)$med['unit_price'],
                         'line_total' => $lineTotal,
                     ];
                 }

@@ -102,11 +102,11 @@ class Sale extends Model
     public function getRevenueByDay(int $days = 7): array
     {
         $result = [];
+        $stmt = $this->db->prepare('SELECT COALESCE(SUM(total_amount), 0) FROM sales WHERE created_at BETWEEN ? AND ?');
         for ($i = $days - 1; $i >= 0; $i--) {
             $d = date('Y-m-d', strtotime("-{$i} days"));
             $label = date('D', strtotime($d));
-            $stmt = $this->db->prepare('SELECT COALESCE(SUM(total_amount), 0) FROM sales WHERE date(created_at) = ?');
-            $stmt->execute([$d]);
+            $stmt->execute(["{$d} 00:00:00", "{$d} 23:59:59"]);
             $result[] = [
                 'date' => $d,
                 'label' => $label,
@@ -118,17 +118,15 @@ class Sale extends Model
 
     public function getStaffRevenueByHour(int $userId): array
     {
-        $hours = range(8, 21); // 8a to 9p
-        $stmt = $this->db->prepare("
-            SELECT CAST(strftime('%H', created_at) AS INTEGER) AS hr, COALESCE(SUM(total_amount), 0) AS rev
-            FROM sales
-            WHERE user_id = ? AND created_at >= datetime('now', '-7 days')
-            GROUP BY hr
-        ");
-        $stmt->execute([$userId]);
+        $hours = range(8, 21);
+        $since7d = date('Y-m-d H:i:s', strtotime('-7 days'));
+        $stmt = $this->db->prepare('SELECT created_at, total_amount FROM sales WHERE user_id = ? AND created_at >= ?');
+        $stmt->execute([$userId, $since7d]);
+
         $map = [];
         foreach ($stmt->fetchAll() as $r) {
-            $map[(int)$r['hr']] = round((float)$r['rev'], 2);
+            $hr = (int)date('G', strtotime($r['created_at']));
+            $map[$hr] = ($map[$hr] ?? 0.0) + (float)$r['total_amount'];
         }
 
         $out = [];
@@ -137,7 +135,7 @@ class Sale extends Model
             $out[] = [
                 'hour' => $h,
                 'label' => $label,
-                'revenue' => $map[$h] ?? 0.0,
+                'revenue' => round($map[$h] ?? 0.0, 2),
             ];
         }
         return $out;
@@ -145,15 +143,18 @@ class Sale extends Model
 
     public function getStaffTeamRank(int $userId): array
     {
+        $since7d = date('Y-m-d H:i:s', strtotime('-7 days'));
         $sql = "
             SELECT u.id, COALESCE(SUM(s.total_amount), 0) AS rev
             FROM users u
-            LEFT JOIN sales s ON s.user_id = u.id AND s.created_at >= datetime('now', '-7 days')
+            LEFT JOIN sales s ON s.user_id = u.id AND s.created_at >= ?
             WHERE u.role = 'staff' AND u.status = 'active'
             GROUP BY u.id
             ORDER BY rev DESC
         ";
-        $rows = $this->db->query($sql)->fetchAll();
+        $stmt = $this->db->prepare($sql);
+        $stmt->execute([$since7d]);
+        $rows = $stmt->fetchAll();
         $rank = 1;
         $total = count($rows);
         foreach ($rows as $idx => $r) {
@@ -178,7 +179,7 @@ class Sale extends Model
             FROM users u
             LEFT JOIN sales s ON s.user_id = u.id AND s.created_at BETWEEN ? AND ?
             WHERE u.role = 'staff'
-            GROUP BY u.id
+            GROUP BY u.id, u.full_name, u.status
             ORDER BY revenue DESC, u.full_name ASC
         ";
         $stmt = $this->db->prepare($sql);
@@ -203,7 +204,6 @@ class Sale extends Model
         if ($userId !== null) {
             $params[] = $userId;
         }
-        $params[] = $limit;
 
         $sql = "
             SELECT
@@ -215,8 +215,7 @@ class Sale extends Model
             WHERE s.created_at BETWEEN ? AND ? {$userClause}
             GROUP BY si.medicine_id, si.medicine_name
             ORDER BY total_revenue DESC
-            LIMIT ?
-        ";
+            LIMIT " . (int)$limit;
         $stmt = $this->db->prepare($sql);
         $stmt->execute($params);
         return $stmt->fetchAll();
@@ -225,7 +224,7 @@ class Sale extends Model
     public function getLatestBills(?int $userId = null, int $limit = 5): array
     {
         $where = $userId !== null ? 'WHERE s.user_id = ?' : '';
-        $params = $userId !== null ? [$userId, $limit] : [$limit];
+        $params = $userId !== null ? [$userId] : [];
 
         $sql = "
             SELECT
@@ -236,8 +235,7 @@ class Sale extends Model
             JOIN users u ON u.id = s.user_id
             {$where}
             ORDER BY s.created_at DESC, s.id DESC
-            LIMIT ?
-        ";
+            LIMIT " . (int)$limit;
         $stmt = $this->db->prepare($sql);
         $stmt->execute($params);
         return $stmt->fetchAll();
@@ -260,11 +258,14 @@ class Sale extends Model
 
         $range = $filters['range'] ?? '30d';
         if ($range === 'today') {
-            $where[] = "date(s.created_at) = date('now')";
+            $where[] = 's.created_at >= ?';
+            $params[] = date('Y-m-d 00:00:00');
         } elseif ($range === '7d') {
-            $where[] = "s.created_at >= datetime('now', '-7 days')";
+            $where[] = 's.created_at >= ?';
+            $params[] = date('Y-m-d H:i:s', strtotime('-7 days'));
         } elseif ($range === '30d') {
-            $where[] = "s.created_at >= datetime('now', '-30 days')";
+            $where[] = 's.created_at >= ?';
+            $params[] = date('Y-m-d H:i:s', strtotime('-30 days'));
         }
 
         if (!empty($filters['q'])) {

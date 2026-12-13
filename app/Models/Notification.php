@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace App\Models;
 
+use App\Core\Database;
 use App\Core\Model;
 
 class Notification extends Model
@@ -15,7 +16,6 @@ class Notification extends Model
 
         $alerts = [];
 
-        // Low stock alerts
         $lowStmt = $this->db->prepare('SELECT * FROM medicines WHERE stock_qty < ? ORDER BY stock_qty ASC');
         $lowStmt->execute([$threshold]);
         foreach ($lowStmt->fetchAll() as $m) {
@@ -34,17 +34,12 @@ class Notification extends Model
             ];
         }
 
-        // Expiry alerts
-        $expStmt = $this->db->prepare("
-            SELECT *, CAST((julianday(expiry_date) - julianday('now')) AS INTEGER) AS days_left
-            FROM medicines
-            WHERE expiry_date <= date('now', '+' || ? || ' days')
-            ORDER BY expiry_date ASC
-        ");
-        $expStmt->execute([$expiryDays]);
+        $cutoff = date('Y-m-d', strtotime("+{$expiryDays} days"));
+        $expStmt = $this->db->prepare('SELECT * FROM medicines WHERE expiry_date <= ? ORDER BY expiry_date ASC');
+        $expStmt->execute([$cutoff]);
         foreach ($expStmt->fetchAll() as $m) {
             $key = 'exp_' . $m['id'];
-            $daysLeft = (int)$m['days_left'];
+            $daysLeft = (int)floor((strtotime($m['expiry_date']) - strtotime(date('Y-m-d'))) / 86400);
             $alerts[] = [
                 'key' => $key,
                 'type' => 'expiry',
@@ -62,7 +57,10 @@ class Notification extends Model
 
     public function markAllRead(int $userId, array $keys): void
     {
-        $stmt = $this->db->prepare('INSERT OR IGNORE INTO notification_reads (user_id, alert_key) VALUES (?, ?)');
+        $sql = Database::isMysql()
+            ? 'INSERT IGNORE INTO notification_reads (user_id, alert_key) VALUES (?, ?)'
+            : 'INSERT OR IGNORE INTO notification_reads (user_id, alert_key) VALUES (?, ?)';
+        $stmt = $this->db->prepare($sql);
         foreach ($keys as $key) {
             $stmt->execute([$userId, $key]);
         }

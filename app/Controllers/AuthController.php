@@ -44,14 +44,14 @@ class AuthController extends Controller
             $this->redirect('/login');
         }
 
-        unset($user['password_hash']);
-        $_SESSION['user'] = $user;
+        $this->setAuthUser($user);
 
         $this->redirect($user['role'] === 'admin' ? '/admin' : '/staff');
     }
 
     public function logout(): void
     {
+        $this->clearAuthUser();
         session_destroy();
         $this->redirect('/login');
     }
